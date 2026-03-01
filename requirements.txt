@@ -1,0 +1,7 @@
+streamlit==1.43.2
+numpy==2.2.4
+scipy==1.15.2
+matplotlib==3.10.1
+scikit-image==0.25.2
+shapely==2.1.0
+ezdxf==1.4.2

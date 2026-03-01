@@ -1,0 +1,22 @@
+FROM public.ecr.aws/docker/library/python:3.12-slim
+
+# AWS Lambda Web Adapter extension
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt/extensions/lambda-adapter
+
+WORKDIR /var/task
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app.py ./
+COPY entrypoint.sh ./
+COPY .streamlit/ ./.streamlit/
+RUN chmod +x ./entrypoint.sh
+
+ENV MPLBACKEND=Agg
+ENV PORT=8501
+ENV AWS_LWA_PORT=8501
+ENV STREAMLIT_SERVER_HEADLESS=true
+ENV STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+
+CMD ["./entrypoint.sh"]
