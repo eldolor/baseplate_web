@@ -8,7 +8,7 @@ from pydantic import BaseModel, EmailStr
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
-from scipy.ndimage import binary_dilation, binary_erosion
+from scipy.ndimage import binary_dilation, binary_erosion, convolve
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -67,9 +67,9 @@ class OptimizationResponse(BaseModel):
 
 def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarray]:
     """Run SIMP topology optimization"""
-    # Grid setup
-    nelx = int(params.plate_length * 10)
-    nely = int(params.plate_width * 10)
+    # Grid setup (lower resolution for faster Lambda performance)
+    nelx = int(params.plate_length * 5)
+    nely = int(params.plate_width * 5)
     
     # Material properties
     E0 = 1.0
@@ -81,12 +81,12 @@ def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarra
     
     # Passive elements (bolt holes)
     passive = np.zeros((nely, nelx), dtype=bool)
-    hole_radius_cells = int((params.bolt_dia / 2) * 10)
+    hole_radius_cells = int((params.bolt_dia / 2) * 5)
     
     for i in range(params.bolt_rows):
         for j in range(params.bolt_cols):
-            cx = int((params.plate_length / 2 - params.bolt_spacing_x * (params.bolt_cols - 1) / 2 + j * params.bolt_spacing_x) * 10)
-            cy = int((params.plate_width / 2 - params.bolt_spacing_y * (params.bolt_rows - 1) / 2 + i * params.bolt_spacing_y) * 10)
+            cx = int((params.plate_length / 2 - params.bolt_spacing_x * (params.bolt_cols - 1) / 2 + j * params.bolt_spacing_x) * 5)
+            cy = int((params.plate_width / 2 - params.bolt_spacing_y * (params.bolt_rows - 1) / 2 + i * params.bolt_spacing_y) * 5)
             
             for ii in range(nely):
                 for jj in range(nelx):
@@ -112,7 +112,7 @@ def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarra
     # Boundary conditions
     fixed_dofs = []
     if params.column_type == "Square":
-        col_size_cells = int(params.column_size * 10)
+        col_size_cells = int(params.column_size * 5)
         cx_start = (nelx - col_size_cells) // 2
         cx_end = cx_start + col_size_cells
         cy_start = (nely - col_size_cells) // 2
@@ -196,18 +196,25 @@ def lk():
 
 
 def apply_filter(dc, rmin, nelx, nely):
-    """Apply density filter"""
-    dcf = np.zeros_like(dc)
-    for ely in range(nely):
-        for elx in range(nelx):
-            sum_w = 0.0
-            for i in range(max(0, ely - int(np.ceil(rmin))), min(nely, ely + int(np.ceil(rmin)) + 1)):
-                for j in range(max(0, elx - int(np.ceil(rmin))), min(nelx, elx + int(np.ceil(rmin)) + 1)):
-                    fac = rmin - np.sqrt((ely - i)**2 + (elx - j)**2)
-                    if fac > 0:
-                        sum_w += fac
-                        dcf[ely, elx] += fac * dc[i, j]
-            dcf[ely, elx] /= sum_w
+    """Apply density filter using convolution for efficiency"""
+    # Create filter kernel
+    kernel_size = int(2 * np.ceil(rmin) + 1)
+    kernel = np.zeros((kernel_size, kernel_size))
+    center = kernel_size // 2
+    
+    # Build radial filter kernel
+    for i in range(kernel_size):
+        for j in range(kernel_size):
+            dist = np.sqrt((i - center)**2 + (j - center)**2)
+            if dist < rmin:
+                kernel[i, j] = rmin - dist
+    
+    # Apply convolution filter
+    dcf_weighted = convolve(dc * kernel[center, center], kernel, mode='constant')
+    dcf_kernel_sum = convolve(np.ones_like(dc), kernel, mode='constant')
+    
+    # Avoid division by zero
+    dcf = np.divide(dcf_weighted, dcf_kernel_sum, where=dcf_kernel_sum != 0, out=np.zeros_like(dcf_weighted))
     return dcf
 
 

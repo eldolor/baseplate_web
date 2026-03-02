@@ -1,5 +1,7 @@
 import SwiftUI
 import Foundation
+import UIKit
+import Combine
 
 class OptimizerViewModel: ObservableObject {
     // API Configuration
