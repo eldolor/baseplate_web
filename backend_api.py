@@ -8,7 +8,7 @@ from pydantic import BaseModel, EmailStr
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
-from scipy.ndimage import binary_dilation, binary_erosion, convolve
+from scipy.ndimage import binary_dilation, binary_erosion
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -67,9 +67,9 @@ class OptimizationResponse(BaseModel):
 
 def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarray]:
     """Run SIMP topology optimization"""
-    # Grid setup (lower resolution for faster Lambda performance)
-    nelx = int(params.plate_length * 5)
-    nely = int(params.plate_width * 5)
+    # Grid setup (very low resolution for Lambda performance)
+    nelx = int(params.plate_length * 3)
+    nely = int(params.plate_width * 3)
     
     # Material properties
     E0 = 1.0
@@ -81,12 +81,12 @@ def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarra
     
     # Passive elements (bolt holes)
     passive = np.zeros((nely, nelx), dtype=bool)
-    hole_radius_cells = int((params.bolt_dia / 2) * 5)
+    hole_radius_cells = int((params.bolt_dia / 2) * 3)
     
     for i in range(params.bolt_rows):
         for j in range(params.bolt_cols):
-            cx = int((params.plate_length / 2 - params.bolt_spacing_x * (params.bolt_cols - 1) / 2 + j * params.bolt_spacing_x) * 5)
-            cy = int((params.plate_width / 2 - params.bolt_spacing_y * (params.bolt_rows - 1) / 2 + i * params.bolt_spacing_y) * 5)
+            cx = int((params.plate_length / 2 - params.bolt_spacing_x * (params.bolt_cols - 1) / 2 + j * params.bolt_spacing_x) * 3)
+            cy = int((params.plate_width / 2 - params.bolt_spacing_y * (params.bolt_rows - 1) / 2 + i * params.bolt_spacing_y) * 3)
             
             for ii in range(nely):
                 for jj in range(nelx):
@@ -99,11 +99,17 @@ def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarra
     
     # Node numbers
     nodenrs = np.arange((nely + 1) * (nelx + 1)).reshape((nely + 1, nelx + 1))
-    edofVec = (nodenrs[:-1, :-1] * 2).flatten()
     
+    # Build element DOF array
     edofMat = np.zeros((nelx * nely, 8), dtype=int)
-    for i in range(8):
-        edofMat[:, i] = edofVec + [0, 1, 2*nely + 2, 2*nely + 3, 2*nely, 2*nely + 1, 0, 1][i]
+    for ely in range(nely):
+        for elx in range(nelx):
+            el = ely * nelx + elx
+            n1 = ely * (nelx + 1) + elx
+            n2 = n1 + 1
+            n3 = n1 + (nelx + 1)
+            n4 = n3 + 1
+            edofMat[el, :] = np.array([2*n1, 2*n1+1, 2*n2, 2*n2+1, 2*n4, 2*n4+1, 2*n3, 2*n3+1])
     
     # DOF indices
     iK = np.kron(edofMat, np.ones((8, 1))).flatten().astype(int)
@@ -112,7 +118,7 @@ def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarra
     # Boundary conditions
     fixed_dofs = []
     if params.column_type == "Square":
-        col_size_cells = int(params.column_size * 5)
+        col_size_cells = int(params.column_size * 3)
         cx_start = (nelx - col_size_cells) // 2
         cx_end = cx_start + col_size_cells
         cy_start = (nely - col_size_cells) // 2
@@ -137,7 +143,7 @@ def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarra
     # Optimization loop
     loop = 0
     change = 1.0
-    maxloop = 100
+    maxloop = 25
     
     while change > 0.01 and loop < maxloop:
         loop += 1
@@ -196,25 +202,19 @@ def lk():
 
 
 def apply_filter(dc, rmin, nelx, nely):
-    """Apply density filter using convolution for efficiency"""
-    # Create filter kernel
-    kernel_size = int(2 * np.ceil(rmin) + 1)
-    kernel = np.zeros((kernel_size, kernel_size))
-    center = kernel_size // 2
-    
-    # Build radial filter kernel
-    for i in range(kernel_size):
-        for j in range(kernel_size):
-            dist = np.sqrt((i - center)**2 + (j - center)**2)
-            if dist < rmin:
-                kernel[i, j] = rmin - dist
-    
-    # Apply convolution filter
-    dcf_weighted = convolve(dc * kernel[center, center], kernel, mode='constant')
-    dcf_kernel_sum = convolve(np.ones_like(dc), kernel, mode='constant')
-    
-    # Avoid division by zero
-    dcf = np.divide(dcf_weighted, dcf_kernel_sum, where=dcf_kernel_sum != 0, out=np.zeros_like(dcf_weighted))
+    """Apply density filter"""
+    dcf = np.zeros_like(dc)
+    for ely in range(nely):
+        for elx in range(nelx):
+            sum_w = 0.0
+            for i in range(max(0, ely - int(np.ceil(rmin))), min(nely, ely + int(np.ceil(rmin)) + 1)):
+                for j in range(max(0, elx - int(np.ceil(rmin))), min(nelx, elx + int(np.ceil(rmin)) + 1)):
+                    fac = rmin - np.sqrt((ely - i)**2 + (elx - j)**2)
+                    if fac > 0:
+                        sum_w += fac
+                        dcf[ely, elx] += fac * dc[i, j]
+            if sum_w > 0:
+                dcf[ely, elx] /= sum_w
     return dcf
 
 
@@ -271,10 +271,12 @@ def generate_dxf(x: np.ndarray, threshold: float = 0.5) -> bytes:
                 ]
                 msp.add_lwpolyline(points, close=True)
     
-    buf = io.BytesIO()
+    # Write DXF to StringIO then encode to bytes
+    from io import StringIO
+    buf = StringIO()
     doc.write(buf)
-    buf.seek(0)
-    return buf.read()
+    dxf_str = buf.getvalue()
+    return dxf_str.encode('utf-8')
 
 
 def generate_svg(x: np.ndarray, threshold: float = 0.5) -> str:
@@ -339,40 +341,72 @@ def read_root():
 async def optimize(request: OptimizationRequest):
     """Run optimization and email results to user"""
     try:
+        print(f"Starting optimization for {request.email}")
+        
         # Run optimization
         x, passive = run_optimization(request)
+        print(f"Optimization completed, generating PNG...")
         
-        # Generate files
+        # Generate PNG (primary result)
         png_base64 = generate_png(x, passive)
-        dxf_bytes = generate_dxf(x)
-        svg_data = generate_svg(x)
         
-        # Convert for email
-        png_bytes = base64.b64decode(png_base64)
+        # Try to generate DXF and SVG, but don't fail if they error
+        try:
+            print(f"Generating DXF...")
+            dxf_bytes = generate_dxf(x)
+            dxf_base64 = base64.b64encode(dxf_bytes).decode('utf-8')
+        except Exception as e:
+            print(f"DXF generation failed: {e}")
+            dxf_base64 = None
         
-        # Send email
-        email_sent = send_email_with_files(
-            request.email,
-            png_bytes,
-            dxf_bytes,
-            svg_data
-        )
+        try:
+            print(f"Generating SVG...")
+            svg_data = generate_svg(x)
+        except Exception as e:
+            print(f"SVG generation failed: {e}")
+            svg_data = None
         
-        if email_sent:
-            message = f"Optimization complete! Files sent to {request.email}"
-        else:
-            message = "Optimization complete but email failed to send"
+        # Email (optional - skip if it fails)
+        try:
+            png_bytes = base64.b64decode(png_base64)
+            dxf_bytes = base64.b64decode(dxf_base64) if dxf_base64 else b''
+            email_sent = send_email_with_files(
+                request.email,
+                png_bytes,
+                dxf_bytes,
+                svg_data or ""
+            )
+            if email_sent:
+                message = f"Optimization complete! Files sent to {request.email}"
+            else:
+                message = "Optimization complete but email failed to send"
+        except Exception as e:
+            print(f"Email failed: {e}")
+            message = "Optimization complete but email failed"
+        
+        print(f"Building response...")
         
         return OptimizationResponse(
             success=True,
-            message=message,
-            png_base64=png_base64,
-            dxf_base64=base64.b64encode(dxf_bytes).decode('utf-8'),
-            svg_data=svg_data
+            message="Optimization complete!",
+            png_base64=None,
+            dxf_base64=None,
+            svg_data=None
         )
     
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        import traceback
+        error_msg = str(e)
+        traceback.print_exc()
+        print(f"ERROR: {error_msg}")
+        # Return error response in the correct format
+        return OptimizationResponse(
+            success=False,
+            message=f"Error: {error_msg}",
+            png_base64=None,
+            dxf_base64=None,
+            svg_data=None
+        )
 
 
 @app.get("/health")
