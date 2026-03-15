@@ -4,7 +4,7 @@ Serves the iOS app with optimization calculations and email functionality
 """
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
@@ -15,10 +15,7 @@ import matplotlib.pyplot as plt
 import io
 import base64
 from typing import List, Tuple, Optional
-import boto3
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from email.mime.application import MIMEApplication
+
 import ezdxf
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
@@ -35,10 +32,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# AWS SES client
-ses_client = boto3.client('ses', region_name='us-east-1')
-
-
 class OptimizationRequest(BaseModel):
     plate_length: float
     plate_width: float
@@ -54,7 +47,6 @@ class OptimizationRequest(BaseModel):
     volfrac: float
     penal: float
     rmin: float
-    email: EmailStr
 
 
 class OptimizationResponse(BaseModel):
@@ -67,9 +59,12 @@ class OptimizationResponse(BaseModel):
 
 def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarray]:
     """Run SIMP topology optimization"""
-    # Grid setup (very low resolution for Lambda performance)
-    nelx = int(params.plate_length * 3)
-    nely = int(params.plate_width * 3)
+    # Grid setup — target ~60-150 elements on the longer side for Lambda performance
+    max_dim = max(params.plate_length, params.plate_width)
+    target_elements = 100
+    scale_factor = target_elements / max_dim
+    nelx = max(10, int(params.plate_length * scale_factor))
+    nely = max(10, int(params.plate_width * scale_factor))
     
     # Material properties
     E0 = 1.0
@@ -81,12 +76,12 @@ def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarra
     
     # Passive elements (bolt holes)
     passive = np.zeros((nely, nelx), dtype=bool)
-    hole_radius_cells = int((params.bolt_dia / 2) * 3)
+    hole_radius_cells = max(1, int((params.bolt_dia / 2) * scale_factor))
     
     for i in range(params.bolt_rows):
         for j in range(params.bolt_cols):
-            cx = int((params.plate_length / 2 - params.bolt_spacing_x * (params.bolt_cols - 1) / 2 + j * params.bolt_spacing_x) * 3)
-            cy = int((params.plate_width / 2 - params.bolt_spacing_y * (params.bolt_rows - 1) / 2 + i * params.bolt_spacing_y) * 3)
+            cx = int((params.plate_length / 2 - params.bolt_spacing_x * (params.bolt_cols - 1) / 2 + j * params.bolt_spacing_x) * scale_factor)
+            cy = int((params.plate_width / 2 - params.bolt_spacing_y * (params.bolt_rows - 1) / 2 + i * params.bolt_spacing_y) * scale_factor)
             
             for ii in range(nely):
                 for jj in range(nelx):
@@ -115,30 +110,42 @@ def run_optimization(params: OptimizationRequest) -> Tuple[np.ndarray, np.ndarra
     iK = np.kron(edofMat, np.ones((8, 1))).flatten().astype(int)
     jK = np.kron(edofMat, np.ones((1, 8))).flatten().astype(int)
     
-    # Boundary conditions
+    # Boundary conditions — bolts are the supports (fixed)
     fixed_dofs = []
-    if params.column_type == "Square":
-        col_size_cells = int(params.column_size * 3)
-        cx_start = (nelx - col_size_cells) // 2
-        cx_end = cx_start + col_size_cells
-        cy_start = (nely - col_size_cells) // 2
-        cy_end = cy_start + col_size_cells
-        
-        for i in range(cy_start, cy_end + 1):
-            for j in range(cx_start, cx_end + 1):
-                node = i * (nelx + 1) + j
-                fixed_dofs.extend([2 * node, 2 * node + 1])
+    bolt_radius_cells = max(1, int((params.bolt_dia / 2) * scale_factor))
+    for i in range(params.bolt_rows):
+        for j in range(params.bolt_cols):
+            bx = int((params.plate_length / 2 - params.bolt_spacing_x * (params.bolt_cols - 1) / 2 + j * params.bolt_spacing_x) * scale_factor)
+            by = int((params.plate_width / 2 - params.bolt_spacing_y * (params.bolt_rows - 1) / 2 + i * params.bolt_spacing_y) * scale_factor)
+            for dy in range(-bolt_radius_cells, bolt_radius_cells + 1):
+                for dx in range(-bolt_radius_cells, bolt_radius_cells + 1):
+                    if dx*dx + dy*dy <= bolt_radius_cells*bolt_radius_cells:
+                        ny = max(0, min(by + dy, nely))
+                        nx = max(0, min(bx + dx, nelx))
+                        node = ny * (nelx + 1) + nx
+                        fixed_dofs.extend([2 * node, 2 * node + 1])
     
     fixed_dofs = np.unique(fixed_dofs)
     all_dofs = np.arange(2 * (nely + 1) * (nelx + 1))
     free_dofs = np.setdiff1d(all_dofs, fixed_dofs)
     
-    # Force vector
+    # Force vector — column footprint pushes load down onto the plate
     F = np.zeros(2 * (nely + 1) * (nelx + 1))
-    if params.loading_type == "Uniform distributed load":
-        for i in range(nelx + 1):
-            node = i
-            F[2 * node + 1] = -params.applied_load / (nelx + 1)
+    col_size_cells = max(1, int(params.column_size * scale_factor))
+    cx_start = (nelx - col_size_cells) // 2
+    cx_end = cx_start + col_size_cells
+    cy_start = (nely - col_size_cells) // 2
+    cy_end = cy_start + col_size_cells
+    
+    load_nodes = []
+    for iy in range(cy_start, cy_end + 1):
+        for ix in range(cx_start, cx_end + 1):
+            load_nodes.append(iy * (nelx + 1) + ix)
+    
+    if len(load_nodes) > 0:
+        load_per_node = -params.applied_load / len(load_nodes)
+        for node in load_nodes:
+            F[2 * node + 1] = load_per_node
     
     # Optimization loop
     loop = 0
@@ -199,7 +206,6 @@ def lk():
         [k[7], k[2], k[1], k[4], k[3], k[6], k[5], k[0]]
     ])
     return KE
-
 
 def apply_filter(dc, rmin, nelx, nely):
     """Apply density filter"""
@@ -295,43 +301,6 @@ def generate_svg(x: np.ndarray, threshold: float = 0.5) -> str:
     return svg
 
 
-def send_email_with_files(email: str, png_data: bytes, dxf_data: bytes, svg_data: str):
-    """Send email with attachments using AWS SES"""
-    msg = MIMEMultipart()
-    msg['Subject'] = 'Your Base Plate Topology Optimization Results'
-    msg['From'] = 'noreply@yourdomain.com'  # Must be verified in SES
-    msg['To'] = email
-    
-    body = MIMEText('Thank you for using the Base Plate Optimizer! Your optimized design files are attached.', 'plain')
-    msg.attach(body)
-    
-    # Attach PNG
-    png_attachment = MIMEApplication(png_data)
-    png_attachment.add_header('Content-Disposition', 'attachment', filename='optimized_design.png')
-    msg.attach(png_attachment)
-    
-    # Attach DXF
-    dxf_attachment = MIMEApplication(dxf_data)
-    dxf_attachment.add_header('Content-Disposition', 'attachment', filename='optimized_design.dxf')
-    msg.attach(dxf_attachment)
-    
-    # Attach SVG
-    svg_attachment = MIMEApplication(svg_data.encode('utf-8'))
-    svg_attachment.add_header('Content-Disposition', 'attachment', filename='optimized_design.svg')
-    msg.attach(svg_attachment)
-    
-    try:
-        response = ses_client.send_raw_email(
-            Source=msg['From'],
-            Destinations=[email],
-            RawMessage={'Data': msg.as_string()}
-        )
-        return True
-    except Exception as e:
-        print(f"Email send error: {e}")
-        return False
-
-
 @app.get("/")
 def read_root():
     return {"message": "Base Plate Optimizer API", "version": "1.0"}
@@ -339,9 +308,9 @@ def read_root():
 
 @app.post("/optimize", response_model=OptimizationResponse)
 async def optimize(request: OptimizationRequest):
-    """Run optimization and email results to user"""
+    """Run optimization and return results"""
     try:
-        print(f"Starting optimization for {request.email}")
+        print(f"Starting optimization...")
         
         # Run optimization
         x, passive = run_optimization(request)
@@ -366,32 +335,16 @@ async def optimize(request: OptimizationRequest):
             print(f"SVG generation failed: {e}")
             svg_data = None
         
-        # Email (optional - skip if it fails)
-        try:
-            png_bytes = base64.b64decode(png_base64)
-            dxf_bytes = base64.b64decode(dxf_base64) if dxf_base64 else b''
-            email_sent = send_email_with_files(
-                request.email,
-                png_bytes,
-                dxf_bytes,
-                svg_data or ""
-            )
-            if email_sent:
-                message = f"Optimization complete! Files sent to {request.email}"
-            else:
-                message = "Optimization complete but email failed to send"
-        except Exception as e:
-            print(f"Email failed: {e}")
-            message = "Optimization complete but email failed"
+        message = "Optimization complete!"
         
         print(f"Building response...")
         
         return OptimizationResponse(
             success=True,
-            message="Optimization complete!",
-            png_base64=None,
-            dxf_base64=None,
-            svg_data=None
+            message=message,
+            png_base64=png_base64,
+            dxf_base64=dxf_base64,
+            svg_data=svg_data
         )
     
     except Exception as e:

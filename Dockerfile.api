@@ -22,7 +22,6 @@ COPY backend_api.py .
 
 # Environment variables for Lambda Web Adapter
 ENV PORT=8000
-ENV AWS_LWA_INVOKE_MODE=response_stream
 ENV PYTHONUNBUFFERED=1
 
 # Expose port
